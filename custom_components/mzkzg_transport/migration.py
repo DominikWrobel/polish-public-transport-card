@@ -37,6 +37,18 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _find_device(registry, identifier, entries):
+    """Look up a device in the relevant config entries, including legacy HA."""
+    lookup = getattr(registry, "async_get_device_by_identifier", None)
+    if lookup is not None:
+        for entry in entries:
+            device = lookup(identifier, entry.entry_id)
+            if device is not None:
+                return device
+        return None
+    return registry.async_get_device(identifiers={identifier})
+
+
 def slugify(value: object) -> str:
     """Create a stable Home Assistant object-id fragment."""
     text = str(value or "").replace("ł", "l").replace("Ł", "L")
@@ -337,14 +349,12 @@ async def async_heal_entity_ids(hass: HomeAssistant) -> None:
         if not stops:
             continue
 
-        hub_device = dev_reg.async_get_device(identifiers={(DOMAIN, provider)})
+        hub_device = _find_device(dev_reg, (DOMAIN, provider), entries)
         hub_device_id = hub_device.id if hub_device else None
         stop_devices: dict[str, str] = {}
         for stop in stops:
             stop_id = stop["stop_id"]
-            device = dev_reg.async_get_device(
-                identifiers={(DOMAIN, f"{provider}_{stop_id}")}
-            )
+            device = _find_device(dev_reg, (DOMAIN, f"{provider}_{stop_id}"), entries)
             if device:
                 stop_devices[stop_id] = device.id
 
@@ -445,9 +455,7 @@ def async_remove_stop_entities(
         return
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
-    device = dev_reg.async_get_device(
-        identifiers={(DOMAIN, f"{provider}_{stop_id}")}
-    )
+    device = _find_device(dev_reg, (DOMAIN, f"{provider}_{stop_id}"), [entry])
     if device is None:
         return
     for entity in er.async_entries_for_device(

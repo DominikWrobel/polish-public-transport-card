@@ -71,8 +71,11 @@ async def _load_stops(self, provider: str) -> list[dict]:
             return await _load_krakow_stops(self)
 
         if provider == PROVIDER_LODZ:
-            return await _load_gtfs_stops(self, 
-                "https://cdn.zbiorkom.live/gtfs/lodz.zip",
+            from .provider_lodz import LODZ_GTFS_URL
+
+            return await _load_gtfs_stops(
+                self,
+                LODZ_GTFS_URL,
                 id_column="stop_code",
             )
 

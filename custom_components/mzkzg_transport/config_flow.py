@@ -522,44 +522,19 @@ class PolishTransportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _load_lodz_groups(self) -> list:
-        """Fetch bus stop groups from rozklady.lodz.pl API."""
-        import aiohttp
+        """Build local groups using official static GTFS only."""
+        from .provider_lodz import _get_gtfs_zip
+        from .lodz_groups import build_groups
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    "http://rozklady.lodz.pl/Home/GetMapBusStopGroupList",
-                    timeout=timeout,
-                ) as resp:
-                    if resp.status != 200:
-                        _LOGGER.warning("Łódź groups API HTTP %s", resp.status)
-                        return []
-                    text = await resp.text()
-                    import json
-                    data = json.loads(text)
+            data = await _get_gtfs_zip(self)
+            if not data:
+                return []
+            groups = await self.hass.async_add_executor_job(build_groups, data)
+            _LOGGER.debug("Łódź GTFS groups: %d groups", len(groups))
+            return groups
         except Exception as exc:
-            _LOGGER.warning("Failed to load Łódź bus stop groups: %s", exc)
+            _LOGGER.warning("Failed to load Łódź GTFS groups: %s", exc)
             return []
-
-        groups = []
-        for item in data:
-            if not isinstance(item, list) or len(item) < 5:
-                continue
-            gid = item[0]
-            gname = item[1]
-            stops = item[4]  # list of [stop_id, stop_name]
-            expanded = [
-                {"id": str(s[0]), "name": s[1]}
-                for s in stops if isinstance(s, list) and len(s) >= 2
-            ]
-            if expanded:
-                groups.append({
-                    "id": str(gid),
-                    "name": gname,
-                    "stops": expanded,
-                })
-        groups.sort(key=lambda g: g["name"].casefold())
-        return groups
 
     async def async_step_lodz_group(self, user_input=None):
         """Łódź: select a bus stop group."""

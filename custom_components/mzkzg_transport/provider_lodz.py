@@ -1,4 +1,4 @@
-"""MPK Łódź provider using rozklady.lodz.pl XML API with GTFS-RT enrichment."""
+"""MPK Łódź: official GTFS and GTFS-RT, with legacy XML fallback."""
 
 import asyncio
 import os
@@ -18,12 +18,14 @@ from .http_utils import fetch_with_retry
 from .gtfsrt_alerts import alerts_for_stop, async_get_alerts
 
 _LOGGER = logging.getLogger(__name__)
-LODZ_URL = "http://rozklady.lodz.pl/Home/GetTimetableReal"
+LODZ_URL = "https://rozklady.lodz.pl/Home/GetTimetableReal"
 LODZ_TRIP_UPDATES = "https://otwarte.miasto.lodz.pl/wp-content/uploads/2025/06/trip_updates.bin"
 LODZ_VEHICLE_POSITIONS = "https://otwarte.miasto.lodz.pl/wp-content/uploads/2025/06/vehicle_positions.bin"
 LODZ_ALERTS = "https://otwarte.miasto.lodz.pl/wp-content/uploads/2025/06/alerts.bin"
-LODZ_GTFS_URL = "https://cdn.zbiorkom.live/gtfs/lodz.zip"
+LODZ_GTFS_URL = "https://otwarte.miasto.lodz.pl/wp-content/uploads/2025/06/GTFS.zip"
 MAX_STOP_NR = 20
+# Keep old groups working during migration; set False for GTFS-only mode.
+LODZ_LEGACY_XML_FALLBACK = False
 _GTFS_MAX_HOURS = 3
 
 
@@ -32,145 +34,212 @@ def _fallback_min(coord) -> int:
 
 
 async def fetch(coord: "PolishTransportCoordinator") -> dict:
-    """Fetch realtime departures from MPK Łódź.
-
-    stop_id formats:
-      - "busStopId:stopNr" e.g. "205:4" — single stop board
-      - "busStopId"         e.g. "205"   — group stop (all boards merged)
-    """
+    """Use official GTFS and exact trip updates; retain XML for unresolved legacy IDs."""
     session = await coord._get_session()
     now = dt_util.now()
-    fb_min = _fallback_min(coord)
+    shared = coord.hass.data[DOMAIN]
+    lock = shared.setdefault("_lodz_static_lock", asyncio.Lock())
+    async with lock:
+        data = await _load_gtfs(coord, session)
+        ids = _resolve_lodz_stops(data, str(coord.stop_id), coord.stop_name, legacy_group=str(getattr(getattr(coord, "config_entry", None), "unique_id", "") or "").startswith("mpk_lodz_group_") and not str(getattr(getattr(coord, "config_entry", None), "unique_id", "") or "").startswith("mpk_lodz_group_gtfs_")) if data else []
+        if ids:
+            from .gtfsrt_parser import _parse_stop_times_for
+            for sid in ids:
+                if sid not in data["gtfs"]["stop_times"]:
+                    await coord.hass.async_add_executor_job(_parse_stop_times_for, data["gtfs"], sid)
+    if not ids:
+        if LODZ_LEGACY_XML_FALLBACK and not str(coord.stop_id).startswith("gtfs:"):
+            _LOGGER.warning("Łódź: unresolved stop %s (%s); using XML only", coord.stop_id, coord.stop_name)
+            return await _fetch_legacy_xml(coord, session, now)
+        _LOGGER.warning("Łódź: unresolved GTFS stop %s (%s); no departures", coord.stop_id, coord.stop_name)
+        return await _result(coord, session, now, [], [])
+    gtfs = data["gtfs"]
+    if not coord.stop_name or coord.stop_name == f"Przystanek {coord.stop_id}":
+        coord.stop_name = gtfs["stops"][ids[0]]["name"]
+    updates, positions = await _get_live_feeds(coord, session)
+    departures = _build_departures(gtfs, ids, updates, positions, now, coord.provider)
+    _LOGGER.debug("Łódź stop %s -> %s: %d departures, %d realtime; %d updated trips, %d positions",
+                  coord.stop_id, ids, len(departures), sum(d["realtime"] for d in departures), len(updates), len(positions))
+    return await _result(coord, session, now, departures, ids)
 
-    parts = str(coord.stop_id).split(":")
-    stop_id = parts[0]
-    stop_nr = parts[1] if len(parts) > 1 else None
 
-    if stop_nr is not None:
-        stop_nrs = [stop_nr]
-    else:
-        stop_nrs = [str(n) for n in range(1, MAX_STOP_NR + 1)]
+def _resolve_lodz_stops(data, configured_id, name, legacy_group=False):
+    from .gtfsrt_parser import _normalize_stop_text
+    stops = data["gtfs"]["stops"]
+    mapping = data["stop_mapping"]
+    if configured_id.startswith("gtfs:"):
+        sid = configured_id[5:]
+        return [sid] if sid in stops else []
+    wanted = _normalize_stop_text(name)
+    if wanted == _normalize_stop_text(f"Przystanek {configured_id}"):
+        wanted = ""
+    def matches(sid):
+        return sid in stops and (not wanted or _normalize_stop_text(stops[sid]["name"]) == wanted)
+    if legacy_group:
+        # MPK group API returned internal GTFS stop_id, not stop_code.
+        return [configured_id] if matches(configured_id) else []
+    if ":" in configured_id:
+        return []
+    # Four-digit stop codes are the normal single-stop configuration.
+    candidates = [sid for sid in mapping.get(configured_id, []) if matches(sid)]
+    if candidates:
+        return candidates
+    # Older merged entries may have lost their original group unique_id.
+    # Require exact name agreement before accepting an internal ID.
+    if wanted and matches(configured_id):
+        return [configured_id]
+    if configured_id.isdigit():
+        candidates = list(dict.fromkeys(sid for code, values in mapping.items()
+            if code.isdigit() and int(code) == int(configured_id)
+            for sid in values if matches(sid)))
+        if len(candidates) == 1:
+            return candidates
+    return []
 
-    all_departures = []
-    all_departures_from_api = False
-    stop_name = None
 
-    tasks = [_fetch_stop_board(session, stop_id, nr) for nr in stop_nrs]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    for nr, result in zip(stop_nrs, results):
-        if isinstance(result, Exception):
-            _LOGGER.debug("Łódź stop board %s:%s failed: %s", stop_id, nr, result)
+async def _fetch_legacy_xml(coord, session, now):
+    parts = str(coord.stop_id).split(":", 1)
+    numbers = [parts[1]] if len(parts) == 2 else [str(n) for n in range(1, MAX_STOP_NR + 1)]
+    results = await asyncio.gather(*(_fetch_stop_board(session, parts[0], nr) for nr in numbers), return_exceptions=True)
+    departures = []
+    from .gtfsrt_parser import _normalize_stop_text
+    for nr, result in zip(numbers, results):
+        if not result or isinstance(result, Exception):
             continue
-        if result is None:
+        body, name = result
+        if coord.stop_name and coord.stop_name != f"Przystanek {coord.stop_id}" and _normalize_stop_text(name) != _normalize_stop_text(coord.stop_name):
             continue
-        board_text, board_stop_name = result
-        if board_stop_name and not stop_name:
-            stop_name = board_stop_name
-        if not stop_name:
-            stop_name = board_stop_name or f"Przystanek {stop_id}"
-        deps = _parse_board_xml(board_text, now, coord)
-        if deps:
-            all_departures_from_api = True
-        for d in deps:
+        if (not coord.stop_name or coord.stop_name == f"Przystanek {coord.stop_id}") and name:
+            coord.stop_name = name
+        for d in _parse_board_xml(body, now, coord):
             d["stop_board"] = nr
-        all_departures.extend(deps)
+            departures.append(d)
+    await _enrich_lodz_vehicle_positions(session, departures)
+    return await _result(coord, session, now, _deduplicate_prefer_rt(departures), [])
 
-    if not stop_name:
-        stop_name = f"Przystanek {stop_id}"
 
-    if not coord.stop_name:
-        coord.stop_name = stop_name or f"Przystanek {coord.stop_id}"
-
-    gtfs_data = None
-    try:
-        gtfs_data = await _load_gtfs(coord, session)
-        delays = await _fetch_delays(session)
-        if delays and gtfs_data and "stop_mapping" in gtfs_data:
-            _enrich_with_delays(all_departures, delays, gtfs_data["stop_mapping"], stop_id)
-    except Exception as exc:
-        _LOGGER.debug("Łódź GTFS-RT enrichment failed: %s", exc)
-
-    await _enrich_lodz_vehicle_positions(session, all_departures)
-
-    all_departures = _deduplicate_prefer_rt(all_departures)
-    _LOGGER.debug("Łódź fallback check: %d departures (min %d)", len(all_departures), fb_min)
-    if len(all_departures) < fb_min:
-        try:
-            if gtfs_data is None:
-                gtfs_data = await _load_gtfs(coord, session)
-            if gtfs_data and "gtfs" in gtfs_data:
-                gtfs = gtfs_data["gtfs"]
-                gtfs_stop_ids = gtfs_data.get("stop_mapping", {}).get(str(stop_id), [str(stop_id)])
-                _LOGGER.debug("Łódź GTFS stop_ids for fallback: %s", gtfs_stop_ids)
-                seen = set()
-                seen_rt = set()
-                for d in all_departures:
-                    key_time = (d.get("theoretical_time") or d.get("estimated_time") or "")[:16]
-                    h = (d.get("headsign") or "").strip()
-                    seen.add((d.get("route"), h, key_time))
-                    seen_rt.add((d.get("route"), key_time))
-                for gtfs_sid in gtfs_stop_ids:
-                    gtfs_deps = _get_gtfs_stop_departures(gtfs, gtfs_sid, now, coord)
-                    _LOGGER.debug("Łódź GTFS stop %s produced %d deps", gtfs_sid, len(gtfs_deps))
-                    for d in gtfs_deps:
-                        key_time = (d.get("theoretical_time") or d.get("estimated_time") or "")[:16]
-                        h = (d.get("headsign") or "").strip()
-                        key = (d.get("route"), h, key_time)
-                        if key in seen:
-                            continue
-                        if not h and (d.get("route"), key_time) in seen_rt:
-                            continue
-                        seen.add(key)
-                        all_departures.append(d)
-        except Exception as exc:
-            _LOGGER.debug("Łódź GTFS schedule fallback failed: %s", exc)
-    _LOGGER.debug("Łódź after fallback: %d departures", len(all_departures))
-
-    # Merge old RT departures not yet expired when API returned 0
-    if not all_departures_from_api and coord.data:
-        old_deps = coord.data.get("departures", [])
-        now_ts = now.timestamp()
-        merged_rt = 0
-        for d in old_deps:
-            if d.get("realtime"):
-                et = d.get("estimated_time")
-                if et:
-                    try:
-                        et_ts = datetime.fromisoformat(et).timestamp()
-                    except (ValueError, TypeError):
-                        continue
-                    if et_ts > now_ts - 120:
-                        merged_rt += 1
-                        all_departures.append(d)
-        if merged_rt:
-            _LOGGER.debug("Łódź preserved %d old RT departures", merged_rt)
-
-    all_departures.sort(key=lambda x: x.get("estimated_time") or "")
-    return_count = len(all_departures[:30])
-    _LOGGER.debug("Łódź returning %d departures (capped from %d)", return_count, len(all_departures))
-
-    alerts = []
-    alerts_city = []
+async def _result(coord, session, now, departures, ids):
+    departures.sort(key=lambda d: d["estimated_time"])
+    alerts, alerts_city = [], []
     try:
         alerts_city = await async_get_alerts(coord, session, LODZ_ALERTS)
-        alerts = alerts_for_stop(
-            alerts_city,
-            coord.stop_id,
-            {d.get("route") for d in all_departures if d.get("route")},
-        )
-    except Exception as err:  # noqa: BLE001 - alerts must not break departures
-        _LOGGER.debug("Łódź alerts failed: %s", err)
+        routes = {d.get("route") for d in departures}
+        for sid in ids or [coord.stop_id]:
+            for alert in alerts_for_stop(alerts_city, sid, routes):
+                if alert not in alerts:
+                    alerts.append(alert)
+    except Exception as exc:
+        _LOGGER.debug("Łódź alerts failed: %s", exc)
+    return {"stop_id": coord.stop_id, "stop_name": coord.stop_name,
+            "provider": coord.provider, "departures": departures[:30],
+            "alerts": alerts, "alerts_city": alerts_city, "last_update": now.isoformat()}
 
-    return {
-        "stop_id": coord.stop_id,
-        "stop_name": coord.stop_name,
-        "provider": coord.provider,
-        "departures": all_departures[:30],
-        "alerts": alerts,
-        "alerts_city": alerts_city,
-        "last_update": now.isoformat(),
-    }
+
+async def _get_live_feeds(coord, session):
+    import time
+    shared = coord.hass.data[DOMAIN]
+    lock = shared.setdefault("_lodz_rt_lock", asyncio.Lock())
+    async with lock:
+        cache = shared.get("_lodz_rt_cache")
+        if cache and time.monotonic() - cache[0] < 15:
+            return cache[1:]
+        async def read(url):
+            from google.transit import gtfs_realtime_pb2
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    resp.raise_for_status()
+                    raw = await resp.read()
+                feed = gtfs_realtime_pb2.FeedMessage()
+                feed.ParseFromString(raw)
+                if feed.header.timestamp and abs(time.time() - feed.header.timestamp) > 300:
+                    _LOGGER.warning("Łódź stale realtime feed: %s", url)
+                    return None
+                return feed
+            except Exception as exc:
+                _LOGGER.warning("Łódź realtime download/parse failed: %s: %s", url, exc)
+                return None
+        tu, vp = await asyncio.gather(read(LODZ_TRIP_UPDATES), read(LODZ_VEHICLE_POSITIONS))
+        updates = {e.trip_update.trip.trip_id: e.trip_update for e in tu.entity
+                   if e.HasField("trip_update") and e.trip_update.trip.trip_id} if tu else {}
+        positions = {e.vehicle.trip.trip_id: e.vehicle for e in vp.entity
+                     if e.HasField("vehicle") and e.vehicle.trip.trip_id and e.vehicle.HasField("position")} if vp else {}
+        shared["_lodz_rt_cache"] = (time.monotonic(), updates, positions)
+        return updates, positions
+
+
+def _build_departures(gtfs, ids, updates, positions, now, provider):
+    from .gtfsrt_parser import _scheduled_seconds
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    result = []
+    for sid in ids:
+        for st in gtfs["stop_times"].get(sid, []):
+            tid, rid = st["trip_id"], st["route_id"]
+            trip = gtfs["trips"].get(tid, {})
+            route = gtfs["routes"].get(rid, {})
+            h, m, sec = st["departure_time"]
+            scheduled = day + timedelta(hours=h, minutes=m, seconds=sec)
+            seq = int(st.get("stop_sequence") or 0)
+            tu = updates.get(tid)
+            delay, vehicle, skipped = None, None, False
+            if tu is not None and (not tu.trip.start_date or tu.trip.start_date == day.strftime("%Y%m%d")):
+                if tu.trip.schedule_relationship in (3, 7):
+                    continue
+                if tu.HasField("delay"):
+                    delay = tu.delay
+                if tu.HasField("vehicle"):
+                    vehicle = tu.vehicle.label or tu.vehicle.id or None
+                prior = []
+                exact = []
+                for u in tu.stop_time_update:
+                    if (u.HasField("stop_sequence") and u.stop_sequence == seq and (not u.stop_id or u.stop_id == sid)) or (not u.HasField("stop_sequence") and u.stop_id == sid):
+                        exact.append(u)
+                    elif u.HasField("stop_sequence") and u.stop_sequence < seq:
+                        prior.append(u)
+                for u in sorted(prior, key=lambda x: x.stop_sequence) + exact:
+                    if u.schedule_relationship == 2:  # NO_DATA resets propagated delay
+                        delay = None
+                        continue
+                    if u.schedule_relationship == 1:  # SKIPPED
+                        if u in exact:
+                            skipped = True
+                        continue
+                    for field in ("departure", "arrival"):
+                        if not u.HasField(field):
+                            continue
+                        event = getattr(u, field)
+                        if event.HasField("time") and event.time > 0:
+                            seconds = h*3600+m*60+sec if u in exact else _scheduled_seconds(u, st, sid)
+                            if seconds is not None:
+                                delay = int(event.time - (day + timedelta(seconds=seconds)).timestamp())
+                                break
+                        if event.HasField("delay"):
+                            delay = event.delay
+                            break
+            if skipped:
+                continue
+            estimated = scheduled + timedelta(seconds=delay or 0)
+            if estimated < now - timedelta(minutes=1) or estimated > now + timedelta(hours=_GTFS_MAX_HOURS):
+                continue
+            d = {"route": route.get("short_name", rid), "headsign": st.get("headsign") or trip.get("headsign", ""),
+                 "estimated_time": estimated.isoformat(), "theoretical_time": scheduled.isoformat(),
+                 "delay_seconds": delay or 0, "realtime": delay is not None, "trip_id": tid,
+                 "vehicle_type": route.get("type", "bus"), "route_color": route.get("color"),
+                 "wheelchair_accessible": trip.get("wheelchair"), "bike_allowed": trip.get("bike"),
+                 "vehicle_code": vehicle.split("/")[-1] if vehicle else None, "provider": provider}
+            vp = positions.get(tid)
+            if vp is not None and (not vp.trip.start_date or vp.trip.start_date == day.strftime("%Y%m%d")):
+                pos = vp.position
+                if pos.latitude or pos.longitude:
+                    d.update(vehicle_lat=pos.latitude, vehicle_lng=pos.longitude)
+                    if pos.HasField("bearing"):
+                        d["vehicle_direction"] = pos.bearing
+                    if pos.HasField("speed"):
+                        d["vehicle_speed"] = round(pos.speed*3.6)
+                    if not d["vehicle_code"]:
+                        code = vp.vehicle.label or vp.vehicle.id
+                        d["vehicle_code"] = code.split("/")[-1] if code else None
+            result.append(d)
+    return result
 
 
 def _deduplicate_prefer_rt(departures: list) -> list:
@@ -298,9 +367,9 @@ async def _load_gtfs(coord, session=None) -> dict | None:
                 stop_code = row.get("stop_code", "").strip()
                 stop_id = row.get("stop_id", "").strip()
                 if stop_code and stop_id:
-                    mapping.setdefault(stop_code, []).append(stop_id)
-                if stop_id:
-                    mapping.setdefault(stop_id, []).append(stop_id)
+                    ids = mapping.setdefault(stop_code, [])
+                    if stop_id not in ids:
+                        ids.append(stop_id)
 
         # Parse full GTFS schedule
         from .gtfsrt_parser import _parse_gtfs_zip
@@ -359,7 +428,7 @@ async def _get_gtfs_zip(coord, session=None) -> bytes | None:
         except (OSError, IOError):
             return None
 
-    if disk_date == today and await loop.run_in_executor(None, _zip_exists):
+    if disk_date.split("|", 1)[0] == today and await loop.run_in_executor(None, _zip_exists):
         data = await loop.run_in_executor(None, _read_zip)
         if data:
             _LOGGER.debug("Łódź GTFS loaded from disk cache (%d bytes)", len(data))
@@ -441,78 +510,6 @@ async def _get_gtfs_zip(coord, session=None) -> bytes | None:
     return None
 
 
-def _get_gtfs_stop_departures(gtfs: dict, gtfs_stop_id: str, now, coord) -> list:
-    """Get scheduled departures from GTFS for a specific stop (within _GTFS_MAX_HOURS)."""
-    from .gtfsrt_parser import _parse_stop_times_for
-
-    stop_id_key = str(gtfs_stop_id)
-    if stop_id_key not in gtfs.get("stop_times", {}):
-        _parse_stop_times_for(gtfs, stop_id_key)
-
-    stop_times = gtfs.get("stop_times", {}).get(stop_id_key, [])
-    departures = []
-    cutoff = now + timedelta(hours=_GTFS_MAX_HOURS)
-
-    for st in stop_times:
-        trip_id = st["trip_id"]
-        route_id = st["route_id"]
-        route_name = gtfs.get("routes", {}).get(route_id, {}).get("short_name", route_id)
-        headsign = st.get("headsign") or gtfs.get("trips", {}).get(trip_id, {}).get("headsign", "")
-
-        h, m, s = st["departure_time"]
-        dep_dt = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=h, minutes=m, seconds=s)
-        if dep_dt < now - timedelta(minutes=1):
-            continue
-        if dep_dt > cutoff:
-            continue
-
-        departures.append({
-            "route": route_name,
-            "headsign": headsign,
-            "estimated_time": dep_dt.isoformat(),
-            "theoretical_time": dep_dt.isoformat(),
-            "delay_seconds": 0,
-            "realtime": False,
-            "vehicle_type": gtfs.get("routes", {}).get(route_id, {}).get("type", "bus"),
-            "provider": coord.provider,
-        })
-
-    return departures
-
-
-async def _fetch_delays(session) -> dict:
-    """Fetch GTFS-RT trip updates and return {(route_id, gtfs_stop_id): delay_seconds}."""
-    try:
-        from google.transit import gtfs_realtime_pb2
-
-        async with session.get(
-            LODZ_TRIP_UPDATES, timeout=10
-        ) as resp:
-            if resp.status != 200:
-                return {}
-            data = await resp.read()
-
-        feed = gtfs_realtime_pb2.FeedMessage()
-        feed.ParseFromString(data)
-
-        delays = {}
-        for entity in feed.entity:
-            if not entity.HasField("trip_update"):
-                continue
-            tu = entity.trip_update
-            route_id = tu.trip.route_id
-            for stu in tu.stop_time_update:
-                delay = (
-                    stu.departure.delay if stu.HasField("departure") else
-                    stu.arrival.delay if stu.HasField("arrival") else 0
-                )
-                key = (route_id, stu.stop_id)
-                delays[key] = delay
-        return delays
-    except Exception:
-        return {}
-
-
 async def _enrich_lodz_vehicle_positions(session, departures: list) -> None:
     """Fetch GTFS-RT vehicle positions and add vehicle_lat/lng to departures."""
     if not any(d.get("vehicle_code") for d in departures):
@@ -563,31 +560,3 @@ async def _enrich_lodz_vehicle_positions(session, departures: list) -> None:
     except Exception as e:
         _LOGGER.debug("Łódź vehicle positions failed: %s", e)
 
-
-def _enrich_with_delays(departures: list, delays: dict, stop_mapping: dict, stop_id: str) -> None:
-    """Apply GTFS-RT delay data by matching (route_id, GTFS_stop_id).
-
-    Uses stop_mapping {rozklady_stop_id: [gtfs_stop_id, ...]} built from GTFS static data.
-    """
-    gtfs_stop_ids = stop_mapping.get(stop_id, [])
-    if not gtfs_stop_ids:
-        return
-
-    for d in departures:
-        route = d.get("route", "")
-        for gtfs_sid in gtfs_stop_ids:
-            delay = delays.get((route, gtfs_sid))
-            if delay is not None:
-                d["delay_seconds"] = delay
-                d["realtime"] = True
-                if delay and d.get("theoretical_time"):
-                    try:
-                        theo = datetime.fromisoformat(
-                            d["theoretical_time"].replace("Z", "+00:00")
-                        )
-                        d["estimated_time"] = (
-                            theo + timedelta(seconds=delay)
-                        ).isoformat()
-                    except (ValueError, AttributeError):
-                        pass
-                break
