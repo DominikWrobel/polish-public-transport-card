@@ -16,10 +16,15 @@ from .const import (
     MAX_DEPARTURES,
     PROVIDER_LABELS,
     PROVIDER_PLK,
+    PROVIDER_LODZ,
+    CONF_NAME,
     provider_entity_slug,
 )
 from .coordinator import PolishTransportCoordinator
 from .device_utils import async_link_device_to_parent
+from .group_identity import is_lodz_group, hub_unique, stop_unique, stop_device_key, parent_device_key
+from .migration import slugify
+from .lodz_merge import merge_departures
 
 
 async def async_setup_entry(
@@ -34,7 +39,7 @@ async def async_setup_entry(
     entities = []
     for coordinator in coordinators:
         entities.append(PolishTransportSensor(coordinator, entry))
-    if len(coordinators) > 1:
+    if len(coordinators) > 1 or (coordinators and is_lodz_group(entry)):
         # One hub-level sensor with the merged timeline; per-stop sensors remain
         # available for dashboards that need a single stop.
         entities.append(PolishAggregatedSensor(coordinators, entry))
@@ -65,11 +70,11 @@ class PolishTransportSensor(CoordinatorEntity, SensorEntity):
         stop = coordinator.stop_id
         custom_name = coordinator.stop_name
         stop_label = custom_name or stop
-        self._attr_unique_id = f"{ENTITY_UNIQUE_PREFIX}_{provider}_{stop}"
+        self._attr_unique_id = stop_unique(entry, stop)
         self._attr_name = "Odjazdy"
         self._attr_icon = "mdi:bus-multiple"
         self._attr_device_info = {
-            "identifiers": {(DOMAIN, f"{provider}_{stop}")},
+            "identifiers": {(DOMAIN, stop_device_key(entry, stop))},
             "name": stop_label,
             "manufacturer": DEVICE_MANUFACTURER,
             "model": provider,
@@ -80,8 +85,8 @@ class PolishTransportSensor(CoordinatorEntity, SensorEntity):
         await super().async_added_to_hass()
         async_link_device_to_parent(
             self.hass,
-            {(DOMAIN, f"{self.coordinator.provider}_{self.coordinator.stop_id}")},
-            {(DOMAIN, self.coordinator.provider)},
+            {(DOMAIN, stop_device_key(self._entry, self.coordinator.stop_id))},
+            {(DOMAIN, parent_device_key(self._entry))},
             self._entry.entry_id,
         )
 
@@ -127,7 +132,7 @@ class PolishTransportSensor(CoordinatorEntity, SensorEntity):
                 attrs["latitude"] = self.coordinator.stop_lat
                 attrs["longitude"] = self.coordinator.stop_lon
 
-        attrs["departures"] = data.get("departures", [])
+        attrs["departures"] = data.get("departures", [])[:MAX_DEPARTURES]
         return attrs
 
 
@@ -143,9 +148,11 @@ class PolishAggregatedSensor(SensorEntity):
         provider = coordinators[0].provider if coordinators else entry.data.get(CONF_PROVIDER, "")
         provider_label = PROVIDER_LABELS.get(provider, provider)
         self._provider = provider
-        self._attr_unique_id = f"{ENTITY_UNIQUE_PREFIX}_{provider}_hub"
+        self._attr_unique_id = hub_unique(entry)
         self._attr_name = "Odjazdy"
         self._attr_suggested_object_id = f"{provider_entity_slug(provider)}_odjazdy"
+        if is_lodz_group(entry):
+            self._attr_suggested_object_id = f"{slugify(entry.data.get(CONF_NAME))}_odjazdy_zbiorcze"
         self._attr_icon = "mdi:bus-multiple"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, provider)},
@@ -153,6 +160,10 @@ class PolishAggregatedSensor(SensorEntity):
             "manufacturer": DEVICE_MANUFACTURER,
             "model": provider,
         }
+        if is_lodz_group(entry):
+            self._attr_device_info["identifiers"] = {(DOMAIN, f"{provider}_group_{entry.entry_id}")}
+            self._attr_device_info["name"] = entry.data.get(CONF_NAME) or entry.title
+            self._attr_name = "Odjazdy zbiorcze"
         self._merged_cache = None
 
     @property
@@ -165,12 +176,12 @@ class PolishAggregatedSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         deps = self._merged_departures()
-        data = self._coordinators[0].data if self._coordinators else {}
+        data = (self._coordinators[0].data or {}) if self._coordinators else {}
         attrs = {
             "stop_id": "|".join(c.stop_id for c in self._coordinators),
-            "stop_name": data.get("stop_name", ""),
-            "provider": data.get("provider", ""),
-            "last_update": data.get("last_update", ""),
+            "stop_name": self._entry.data.get(CONF_NAME) if is_lodz_group(self._entry) else data.get("stop_name", ""),
+            "provider": self._provider,
+            "last_update": max((str((c.data or {}).get("last_update") or "") for c in self._coordinators), default=""),
         }
         
         # Calculate min walking distance across all aggregated stops
@@ -207,6 +218,14 @@ class PolishAggregatedSensor(SensorEntity):
     def _merged_departures(self) -> list:
         if self._merged_cache is not None:
             return self._merged_cache
+        if self._provider == PROVIDER_LODZ:
+            self._merged_cache = merge_departures(
+                [(c.stop_id, c.stop_name, (c.data or {}).get("departures", []))
+                 for c in self._coordinators if c.last_update_success],
+                self._entry.options.get("group_max_departures", MAX_DEPARTURES),
+                self._entry.options if is_lodz_group(self._entry) else {},
+            )
+            return self._merged_cache
         all_deps = []
         for c in self._coordinators:
             if c.data:
@@ -220,19 +239,22 @@ class PolishAggregatedSensor(SensorEntity):
     def available(self) -> bool:
         return any(c.last_update_success for c in self._coordinators)
 
-    async def async_update(self) -> None:
-        for c in self._coordinators:
-            await c.async_refresh()
-        self._merged_cache = None
+    @property
+    def should_poll(self) -> bool:
+        return False
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            self._entry.add_update_listener(self._async_update_from_coordinators)
-        )
+        await super().async_added_to_hass()
+        for coordinator in self._coordinators:
+            self.async_on_remove(coordinator.async_add_listener(self._handle_update))
+        self.async_on_remove(self._entry.add_update_listener(self._async_update_from_coordinators))
 
-    async def _async_update_from_coordinators(self, hass, entry) -> None:
+    def _handle_update(self) -> None:
         self._merged_cache = None
         self.async_write_ha_state()
+
+    async def _async_update_from_coordinators(self, hass, entry) -> None:
+        self._handle_update()
 
 
 class PlkApiUsageSensor(SensorEntity, RestoreEntity):

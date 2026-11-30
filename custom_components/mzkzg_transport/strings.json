@@ -39,6 +39,14 @@
         "data": {
           "group_id": "Hub"
         }
+      },
+      "lodz_custom": {
+        "title": "Łódź — custom group",
+        "description": "Select at least two stops.",
+        "data": {
+          "name": "Group name",
+          "stop_ids": "Stops"
+        }
       }
     },
     "error": {
@@ -61,7 +69,8 @@
         "menu_options": {
           "settings": "Settings",
           "add_stop": "Add stop",
-          "remove_stop": "Remove stop"
+          "remove_stop": "Remove stop",
+          "sync_group": "Review / sync MPK group"
         }
       },
       "settings": {
@@ -78,7 +87,8 @@
           "filter_routes": "Route filter",
           "highlight_mode": "Highlight mode",
           "hide_terminus": "Hide terminus",
-          "realtime_only": "Realtime only"
+          "realtime_only": "Realtime only",
+          "group_max_departures": "Group departure limit"
         }
       },
       "add_stop": {
@@ -97,10 +107,18 @@
         "data": {
           "stop_id": "Stop"
         }
+      },
+      "sync_group": {
+        "title": "Sync MPK group",
+        "description": "Added: {added}\nRemoved: {removed}\nConfirm to replace group membership with the current cached MPK definition.",
+        "data": {
+          "confirm": "Confirm"
+        }
       }
     },
     "abort": {
-      "last_stop": "A hub must keep at least one stop."
+      "last_stop": "A hub must keep at least one stop.",
+      "lodz_groups_failed": "Could not load or apply the MPK group."
     },
     "error": {
       "invalid_stop_id": "Invalid stop ID",

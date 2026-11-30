@@ -71,13 +71,10 @@ async def _load_stops(self, provider: str) -> list[dict]:
             return await _load_krakow_stops(self)
 
         if provider == PROVIDER_LODZ:
-            from .provider_lodz import LODZ_GTFS_URL
-
-            return await _load_gtfs_stops(
-                self,
-                LODZ_GTFS_URL,
-                id_column="stop_code",
-            )
+            from .provider_lodz import _get_gtfs_zip
+            from .lodz_groups import stop_catalog
+            raw = await _get_gtfs_zip(self)
+            return await self.hass.async_add_executor_job(stop_catalog, raw) if raw else []
 
         if provider in GTFSRT_PROVIDERS:
             return await _load_gtfsrt_stops(self, provider)

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+from datetime import timedelta
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
@@ -10,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import CONF_API_KEY, CONF_NAME, CONF_PLK_TIER, CONF_PROVIDER, CONF_STOP_ID, CONF_STOPS, CONFIG_ENTRY_VERSION, DEVICE_MANUFACTURER, DOMAIN
 from .coordinator import PolishTransportCoordinator
+from .group_identity import is_lodz_group, parent_device_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,8 +116,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     provider_label = PROVIDER_LABELS.get(provider, provider)
     dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, provider)},
-        name=provider_label,
+        identifiers={(DOMAIN, parent_device_key(entry))},
+        name=entry.data.get(CONF_NAME, provider_label) if is_lodz_group(entry) else provider_label,
         manufacturer=DEVICE_MANUFACTURER,
         model=provider,
         entry_type=dr.DeviceEntryType.SERVICE,
@@ -138,11 +140,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     gtfs_cache.pop(k, None)
             else:
                 gtfs_cache.clear()
+            if not provider or provider == "mpk_lodz":
+                shared = hass.data[DOMAIN]
+                shared.pop("_lodz_gtfs_data", None)
+                shared.pop("_lodz_rt_cache", None)
             _LOGGER.info("GTFS cache cleared%s", f" for {provider}" if provider else "")
         
         hass.services.async_register(DOMAIN, "refresh_gtfs", handle_refresh_gtfs)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if str(entry.data.get("lodz_group_id", "")).startswith("mpk_"):
+        from homeassistant.helpers.event import async_track_time_interval, async_call_later
+        from .lodz_groups import load_groups
+        from .provider_lodz import _get_gtfs_zip
+        from .migration import entry_stops
+        from .const import CONF_OFFLINE_ONLY
+
+        async def verify_group(_now=None):
+            if entry.options.get(CONF_OFFLINE_ONLY, entry.data.get(CONF_OFFLINE_ONLY, False)):
+                return
+            try:
+                raw = await _get_gtfs_zip(coordinators[0]) if coordinators else None
+                groups = await load_groups(coordinators[0], raw, official_only=True) if raw else []
+                match = next((g for g in groups if g["id"] == entry.data.get("lodz_group_id")), None)
+                if match is None:
+                    return
+                configured = {s["stop_id"] for s in entry_stops(entry)}
+                official = {s["id"] for s in match["stops"]}
+                if configured != official:
+                    _LOGGER.warning("Łódź group %s: membership changed (added %s, removed %s); review integration options to sync", entry.title, sorted(official-configured), sorted(configured-official))
+            except Exception as exc:
+                _LOGGER.debug("Łódź group verification failed: %s", exc)
+
+        entry.async_on_unload(async_track_time_interval(hass, verify_group, timedelta(hours=24)))
+        entry.async_on_unload(async_call_later(hass, 30, verify_group))
     return True
 
 

@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .group_identity import is_lodz_group, hub_unique, stop_unique, stop_device_key
 from .const import (
     CONF_API_KEY,
     CONF_NAME,
@@ -333,7 +334,7 @@ async def async_heal_entity_ids(hass: HomeAssistant) -> None:
     groups: dict[str, list[ConfigEntry]] = defaultdict(list)
     for entry in hass.config_entries.async_entries(DOMAIN):
         provider = entry.data.get(CONF_PROVIDER)
-        if provider:
+        if provider and not is_lodz_group(entry):
             groups[provider].append(entry)
 
     for provider, entries in groups.items():
@@ -427,7 +428,7 @@ async def async_normalize_hub_entity_ids(hass: HomeAssistant) -> None:
     registry = er.async_get(hass)
     for entry in hass.config_entries.async_entries(DOMAIN):
         provider = entry.data.get(CONF_PROVIDER)
-        if not provider or len(entry_stops(entry)) <= 1:
+        if not provider or is_lodz_group(entry) or len(entry_stops(entry)) <= 1:
             continue
         unique_id = f"{ENTITY_UNIQUE_PREFIX}_{provider}_hub"
         entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
@@ -455,7 +456,7 @@ def async_remove_stop_entities(
         return
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
-    device = _find_device(dev_reg, (DOMAIN, f"{provider}_{stop_id}"), [entry])
+    device = _find_device(dev_reg, (DOMAIN, stop_device_key(entry, stop_id)), [entry])
     if device is None:
         return
     for entity in er.async_entries_for_device(
@@ -474,7 +475,7 @@ def async_remove_hub_entity(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
     ent_reg = er.async_get(hass)
     entity_id = ent_reg.async_get_entity_id(
-        "sensor", DOMAIN, f"{ENTITY_UNIQUE_PREFIX}_{provider}_hub"
+        "sensor", DOMAIN, hub_unique(entry)
     )
     if entity_id:
         ent_reg.async_remove(entity_id)
@@ -495,7 +496,7 @@ async def async_migrate_entries(hass: HomeAssistant) -> None:
         groups: dict[str, list[ConfigEntry]] = defaultdict(list)
         for entry in entries:
             provider = entry.data.get(CONF_PROVIDER)
-            if provider:
+            if provider and not is_lodz_group(entry):
                 groups[provider].append(entry)
 
         failed = False

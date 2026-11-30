@@ -19,6 +19,12 @@ MAX_SNAPSHOT_DEPARTURES = 100
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.+-]+")
 _KEEP_FIELDS = (
     "route",
+    "trip_id",
+    "stop_id",
+    "stop_sequence",
+    "stop_name",
+    "stop_code",
+    "low_floor",
     "headsign",
     "vehicle_type",
     "route_color",
@@ -66,6 +72,8 @@ def _snapshot_rows(departures: list[dict]) -> list[dict]:
             departure.get("headsign"),
             str(scheduled)[:16],
         )
+        if departure.get("trip_id") and departure.get("stop_id"):
+            key = (departure["trip_id"], departure["stop_id"], departure.get("stop_sequence"), str(scheduled))
         if key in seen:
             continue
         seen.add(key)

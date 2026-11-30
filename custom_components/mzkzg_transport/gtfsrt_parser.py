@@ -106,7 +106,7 @@ def _read_csv(zf, filename):
     return header, rows()
 
 
-def _parse_gtfs_zip(data: bytes) -> dict:
+def _parse_gtfs_zip(data: bytes, service_day=None, strict_calendar=False) -> dict:
     """Parse relevant GTFS files from zip."""
     from datetime import date as dt_date
 
@@ -115,7 +115,7 @@ def _parse_gtfs_zip(data: bytes) -> dict:
     trips = {}
     stop_times = {}  # stop_id -> list of {trip_id, route_id, departure_time, headsign}
     raw_zip = data
-    today = dt_util.now().date()
+    today = service_day or dt_util.now().date()
     today_str = today.strftime("%Y%m%d")
     day_name = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][today.weekday()]
 
@@ -208,7 +208,7 @@ def _parse_gtfs_zip(data: bytes) -> dict:
             bike_idx = header.index("bikes_allowed") if "bikes_allowed" in header else -1
             # calendar_dates-only feeds have no weekday column; the exception
             # rows still tell us which services run today (#32/#33).
-            filter_by_service = has_calendar and (any_weekday_match or bool(active_services))
+            filter_by_service = has_calendar and (strict_calendar or any_weekday_match or bool(active_services))
             for parts in rows:
                 if len(parts) > max(tid_idx, rid_idx):
                     tid = parts[tid_idx]

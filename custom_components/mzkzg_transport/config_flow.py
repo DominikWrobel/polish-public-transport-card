@@ -28,6 +28,7 @@ from homeassistant.core import callback
 
 
 from .config_flow_stops import _load_stops
+from .group_identity import is_lodz_group
 from .const import (
 
 
@@ -211,7 +212,7 @@ def _match_stops(stops: list[dict], query: str, limit: int = MAX_STOP_RESULTS) -
         return []
     matches: list[dict] = []
     for stop in stops:
-        haystack = _normalize_stop_search(f"{stop.get('name', '')} {stop.get('id', '')}")
+        haystack = _normalize_stop_search(f"{stop.get('name', '')} {stop.get('id', '')} {stop.get('code', '')}")
         if all(word in haystack for word in words):
             matches.append(stop)
             if len(matches) >= limit:
@@ -333,6 +334,7 @@ class PolishTransportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 for entry in self.hass.config_entries.async_entries(DOMAIN)
                 if entry.data.get(CONF_PROVIDER) == self._provider
                 and entry.version >= CONFIG_ENTRY_VERSION
+                and not is_lodz_group(entry)
             ),
             None,
         )
@@ -507,6 +509,12 @@ class PolishTransportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if user_input.get("mode") == "group":
                 self._lodz_stops = await self._load_lodz_groups()
                 return await self.async_step_lodz_group()
+            if user_input.get("mode") == "custom":
+                from .provider_lodz import _get_gtfs_zip
+                from .lodz_groups import stop_catalog
+                raw = await _get_gtfs_zip(self)
+                self._stops = await self.hass.async_add_executor_job(lambda: stop_catalog(raw, internal=True)) if raw else []
+                return await self.async_step_lodz_custom()
             # Single stop
             self._stops = await _load_stops(self, self._provider)
             return await self.async_step_stop()
@@ -517,19 +525,47 @@ class PolishTransportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required("mode", default="single"): vol.In({
                     "single": "Pojedynczy przystanek",
                     "group": "Węzeł przesiadkowy (grupa przystanków)",
+                    "custom": "Własna grupa przystanków",
                 })
             }),
         )
 
+    async def async_step_lodz_custom(self, user_input=None):
+        """Create an independent group from public stop codes."""
+        import uuid
+        from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, SelectSelectorMode
+        by_id = {str(s["id"]): s["name"] for s in self._stops}
+        labels = {str(s["id"]): s.get("code") or str(s["id"]) for s in self._stops}
+        if not by_id:
+            return self.async_abort(reason="lodz_groups_failed")
+        errors = {}
+        if user_input is not None:
+            name = str(user_input.get(CONF_NAME, "")).strip()
+            codes = list(dict.fromkeys(user_input.get("stop_ids", [])))
+            if name and len(codes) >= 2 and all(c in by_id for c in codes):
+                gid = "custom_" + uuid.uuid4().hex
+                await self.async_set_unique_id(f"mpk_lodz_group_{gid}")
+                return self.async_create_entry(title=f"Łódź: {name}", data={
+                    CONF_PROVIDER: self._provider, CONF_NAME: name, "lodz_group_id": gid,
+                    CONF_STOPS: [{"stop_id": c, "name": by_id[c]} for c in codes],
+                })
+            errors["base"] = "invalid_group"
+        return self.async_show_form(step_id="lodz_custom", data_schema=vol.Schema({
+            vol.Required(CONF_NAME): str,
+            vol.Required("stop_ids"): SelectSelector(SelectSelectorConfig(
+                options=[{"value": c, "label": f"{labels[c]} — {n}"} for c,n in by_id.items()],
+                multiple=True, mode=SelectSelectorMode.DROPDOWN, sort=False)),
+        }), errors=errors)
+
     async def _load_lodz_groups(self) -> list:
-        """Build local groups using official static GTFS only."""
+        """Load official MPK groups with cache and GTFS fallback."""
         from .provider_lodz import _get_gtfs_zip
-        from .lodz_groups import build_groups
+        from .lodz_groups import load_groups
         try:
             data = await _get_gtfs_zip(self)
             if not data:
                 return []
-            groups = await self.hass.async_add_executor_job(build_groups, data)
+            groups = await load_groups(self, data)
             _LOGGER.debug("Łódź GTFS groups: %d groups", len(groups))
             return groups
         except Exception as exc:
@@ -556,6 +592,7 @@ class PolishTransportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_STOPS: stops_data,
                     CONF_PROVIDER: self._provider,
                     CONF_NAME: selected["name"],
+                    "lodz_group_id": group_id,
                 }
                 return self.async_create_entry(
                     title=f"Łódź: {selected['name']} ({len(stops_data)} przyst.)",
@@ -841,9 +878,44 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
         from .migration import entry_stops
 
         menu = ["settings", "add_stop"]
+        if str(self.config_entry.data.get("lodz_group_id", "")).startswith("mpk_"):
+            menu.append("sync_group")
         if len(entry_stops(self.config_entry)) > 1:
             menu.append("remove_stop")
         return self.async_show_menu(step_id="init", menu_options=menu)
+
+    async def async_step_sync_group(self, user_input=None):
+        """Review current official membership, only replace on explicit confirmation."""
+        from .provider_lodz import _get_gtfs_zip
+        from .lodz_groups import load_groups
+        from .migration import entry_stops, async_remove_stop_entities
+        entry = self.config_entry
+        if user_input is None:
+            raw = await _get_gtfs_zip(self)
+            groups = await load_groups(self, raw, official_only=True) if raw else []
+            selected = next((g for g in groups if g["id"] == entry.data.get("lodz_group_id")), None)
+            if not selected:
+                return self.async_abort(reason="lodz_groups_failed")
+            self._sync_stops = [{"stop_id": s["id"], "name": s["name"]} for s in selected["stops"]]
+        if user_input is not None and user_input.get("confirm"):
+            previous = entry_stops(entry)
+            new_ids = {s["stop_id"] for s in self._sync_stops}
+            data = dict(entry.data)
+            data[CONF_STOPS] = self._sync_stops
+            # Unload before removing registry entries; reload creates new stops.
+            if not await self.hass.config_entries.async_unload(entry.entry_id):
+                return self.async_abort(reason="lodz_groups_failed")
+            for stop in previous:
+                if stop["stop_id"] not in new_ids:
+                    async_remove_stop_entities(self.hass, entry, stop["stop_id"])
+            self.hass.config_entries.async_update_entry(entry, data=data)
+            await self.hass.config_entries.async_setup(entry.entry_id)
+            return self.async_create_entry(title="", data=entry.options)
+        previous = {s["stop_id"]: s["name"] for s in entry_stops(entry)}
+        current = {s["stop_id"]: s["name"] for s in self._sync_stops}
+        return self.async_show_form(step_id="sync_group", data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            description_placeholders={"added": ", ".join(f"{current[s]} ({s})" for s in sorted(current.keys()-previous.keys())) or "—",
+                                      "removed": ", ".join(f"{previous[s]} ({s})" for s in sorted(previous.keys()-current.keys())) or "—"})
 
     async def async_step_settings(self, user_input=None):
         """Manage sleep mode and filters."""
@@ -904,6 +976,9 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
                 CONF_FALLBACK_MIN,
                 default=current_opts.get(CONF_FALLBACK_MIN, DEFAULT_FALLBACK_MIN),
             )] = vol.All(vol.Coerce(int), vol.Range(min=1, max=30))
+        if is_lodz_group(self.config_entry):
+            schema[vol.Optional("group_max_departures", default=_opt("group_max_departures", 100))] = vol.All(vol.Coerce(int), vol.Range(min=1, max=100))
+
         if provider in KIEDYPRZYJEDZIE_PROVIDERS:
             schema[vol.Optional(
                 CONF_TIMETABLE_LINES,
@@ -932,7 +1007,13 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
 
         if self._stops is None:
             self._api_key = self.config_entry.data.get(CONF_API_KEY, "")
-            self._stops = await _load_stops(self, provider)
+            if is_lodz_group(self.config_entry):
+                from .provider_lodz import _get_gtfs_zip
+                from .lodz_groups import stop_catalog
+                raw = await _get_gtfs_zip(self)
+                self._stops = await self.hass.async_add_executor_job(lambda: stop_catalog(raw, internal=True)) if raw else []
+            else:
+                self._stops = await _load_stops(self, provider)
 
         large_list = (
             bool(self._stops)
@@ -958,6 +1039,8 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
             ):
                 errors[CONF_OFFLINE_ONLY] = "offline_cache_missing"
             else:
+                if not name:
+                    name = next((s["name"] for s in self._stops if str(s["id"]) == stop_id), "")
                 data = dict(self.config_entry.data)
                 data[CONF_STOPS] = stops + [{"stop_id": stop_id, "name": name}]
                 options = dict(self.config_entry.options)
@@ -986,7 +1069,7 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
                         options=[
                             SelectOptionDict(
                                 value=str(stop["id"]),
-                                label=f"{stop['name']} ({stop['id']})",
+                                label=f"{stop['name']} ({stop.get('code') or stop['id']})",
                             )
                             for stop in matches
                         ],
@@ -1014,7 +1097,7 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
                             options=[
                                 SelectOptionDict(
                                     value=str(stop["id"]),
-                                    label=f"{stop['name']} ({stop['id']})",
+                                    label=f"{stop['name']} ({stop.get('code') or stop['id']})",
                                 )
                                 for stop in self._stops
                             ],
@@ -1069,7 +1152,7 @@ class PolishTransportOptionsFlow(config_entries.OptionsFlow):
                 data[CONF_STOPS] = remaining
                 self.hass.config_entries.async_update_entry(self.config_entry, data=data)
                 async_remove_stop_entities(self.hass, self.config_entry, stop_id)
-                if len(remaining) <= 1:
+                if len(remaining) <= 1 and not is_lodz_group(self.config_entry):
                     async_remove_hub_entity(self.hass, self.config_entry)
                 await self.hass.config_entries.async_reload(self.config_entry.entry_id)
                 return self.async_create_entry(title="", data=self.config_entry.options)

@@ -260,7 +260,8 @@ class PolishTransportCoordinator(DataUpdateCoordinator):
             else:
                 from . import provider_zkm
                 data = await provider_zkm.fetch(self)
-            data["departures"] = self._deduplicate_prefer_rt(data.get("departures", []))
+            if self.provider != PROVIDER_LODZ:
+                data["departures"] = self._deduplicate_prefer_rt(data.get("departures", []))
             await self._async_save_offline_snapshot(data, now)
 
             # P2.5 — Enrich with stop coordinates and walking distance from HA home
