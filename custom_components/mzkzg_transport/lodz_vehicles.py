@@ -23,7 +23,12 @@ def enrich_vehicle_equipment(departure):
         low, ac = True, True
     elif kind == "tram":
         code = str(departure.get("vehicle_code") or "").strip()
-        number = int(code) if code.isascii() and code.isdecimal() else None
+        # Łódź GTFS-RT encodes tram fleet numbers with an offset of 3000.
+        # Keep vehicle_code unchanged for matching the vehicle on the map.
+        raw_number = int(code) if len(code) == 4 and code.isascii() and code.isdecimal() else None
+        number = raw_number - 3000 if raw_number is not None and 4000 <= raw_number <= 9999 else None
+        if number is not None:
+            departure["vehicle_number"] = str(number)
         if number in TRAM_LOW_FLOOR:
             low, ac = True, number in TRAM_AC
         else:
