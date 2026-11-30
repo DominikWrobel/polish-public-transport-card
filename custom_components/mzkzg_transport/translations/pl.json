@@ -39,6 +39,14 @@
         "data": {
           "group_id": "Węzeł"
         }
+      },
+      "lodz_custom": {
+        "title": "Łódź — własna grupa",
+        "description": "Wybierz minimum dwa stanowiska.",
+        "data": {
+          "name": "Nazwa grupy",
+          "stop_ids": "Przystanki"
+        }
       }
     },
     "error": {
@@ -61,7 +69,8 @@
         "menu_options": {
           "settings": "Ustawienia",
           "add_stop": "Dodaj przystanek",
-          "remove_stop": "Usuń przystanek"
+          "remove_stop": "Usuń przystanek",
+          "sync_group": "Sprawdź / zaktualizuj skład grupy MPK"
         }
       },
       "settings": {
@@ -78,7 +87,8 @@
           "filter_routes": "Filtr linii",
           "highlight_mode": "Tryb wyróżnienia",
           "hide_terminus": "Ukryj kierunek końcowy",
-          "realtime_only": "Tylko w czasie rzeczywistym"
+          "realtime_only": "Tylko w czasie rzeczywistym",
+          "group_max_departures": "Limit odjazdów grupy"
         }
       },
       "add_stop": {
@@ -97,10 +107,18 @@
         "data": {
           "stop_id": "Przystanek"
         }
+      },
+      "sync_group": {
+        "title": "Aktualizacja grupy MPK",
+        "description": "Dodane: {added}\nUsunięte: {removed}\nPotwierdzenie zastąpi skład grupy aktualną zapisaną definicją MPK.",
+        "data": {
+          "confirm": "Zatwierdź"
+        }
       }
     },
     "abort": {
-      "last_stop": "Hub musi mieć co najmniej jeden przystanek."
+      "last_stop": "Hub musi mieć co najmniej jeden przystanek.",
+      "lodz_groups_failed": "Nie można pobrać lub zastosować grupy MPK."
     },
     "error": {
       "invalid_stop_id": "Nieprawidłowy ID przystanku",
