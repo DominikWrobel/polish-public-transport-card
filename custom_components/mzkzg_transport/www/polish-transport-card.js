@@ -510,7 +510,7 @@ var Ee = z.litElementPolyfillSupport;
 Ee?.({ LitElement: B }), (z.litElementVersions ??= []).push("4.2.2");
 //#endregion
 //#region src/utils.js
-var De = "2.0.4", V = {
+var De = "2.1.0", V = {
 	pl: {
 		no_entities: "Dodaj encje sensorów w konfiguracji",
 		no_departures: "Brak nadchodzących odjazdów",
@@ -2545,7 +2545,7 @@ var Q = null, Je = null, Ye = class {
 					...i,
 					_entityId: t,
 					_entityConfig: r,
-					_stopName: n.attributes.stop_name,
+					_stopName: i.stop_name || n.attributes.stop_name,
 					_provider: n.attributes.provider
 				});
 			}
@@ -2572,7 +2572,7 @@ var Q = null, Je = null, Ye = class {
 					...n,
 					_entityId: e,
 					_entityConfig: r,
-					_stopName: t.attributes.stop_name,
+					_stopName: n.stop_name || t.attributes.stop_name,
 					_provider: t.attributes.provider
 				}));
 			}
@@ -2699,6 +2699,7 @@ var Q = null, Je = null, Ye = class {
 		let t = [];
 		for (let n of e) {
 			let e = String(n.theoretical_time || n.estimated_time || "").slice(0, 16), r = `${n._entityId || ""}|${n.route}|${e}`, i = t.find((e) => e.key === r && this._headsignsCompatible(e.base.headsign, n.headsign));
+			if (n.trip_id && n.stop_id && (n.provider === "mpk_lodz" || n._provider === "mpk_lodz")) { r = `${n._entityId || ""}|${n.trip_id}|${n.stop_id}|${n.stop_sequence ?? ""}|${n.theoretical_time || ""}`; i = t.find((e) => e.key === r); }
 			i ? i.base = this._mergeDeparture(i.base, n) : t.push({
 				key: r,
 				base: n
@@ -2942,7 +2943,7 @@ var Q = null, Je = null, Ye = class {
 			let g = d.length ? j`<span class="train-info">${d.join(" · ")}</span>` : N, te = f.length > 0 || h.length > 0 || g !== N ? j`<span class="meta-row">
             ${f.length ? j`<span class="icons">${f}</span>` : N}
             ${h.length || g !== N ? j`<span class="meta-chips">${h}${g}</span>` : N}
-          </span>` : N, _ = e.show_stop_name && e.entities.length > 1 && e.view_mode !== "tabs" && t._stopName, v = (t._stopName || "").replace(/\s*\(?(bus|tramwaj|tram|train|skm)\)?\s*/gi, " ").trim(), y = m || a, b = K(t.estimated_time || t.theoretical_time), x = `${t.route} → ${t.headsign || ""}${b ? `, ${b}` : ""}${m ? `, ${H("show_on_map")}` : ""}`;
+          </span>` : N, _ = e.show_stop_name && (e.entities.length > 1 || t.stop_id) && e.view_mode !== "tabs" && t._stopName, v = (t._stopName || "").replace(/\s*\(?(bus|tramwaj|tram|train|skm)\)?\s*/gi, " ").trim(), y = m || a, b = K(t.estimated_time || t.theoretical_time), x = `${t.route} → ${t.headsign || ""}${b ? `, ${b}` : ""}${m ? `, ${H("show_on_map")}` : ""}`;
 			return j`
         <div class="dep-row ${y ? "interactive" : ""} ${r ? "imminent" : ""} ${t._dimmed ? "dimmed" : ""} ${s ? "cancelled" : ""}"
              tabindex=${y ? "0" : "-1"}
